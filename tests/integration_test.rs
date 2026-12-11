@@ -22,7 +22,7 @@ fn serial_paste() {
 }
 
 #[test]
-fn read_lines() {
+fn read_lines_works() {
     let data = b"a\nb\n".to_vec();
     let l = read_lines(Cursor::new(&data)).unwrap();
     assert_eq!(l, vec!["a".to_string(), "b".to_string()]);

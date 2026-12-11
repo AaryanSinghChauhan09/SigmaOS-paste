@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use sigmaos_paste::{paste_columns, paste_serial, read_lines};
+use sigmaos_paste::{paste_serial, read_lines};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufReader};
