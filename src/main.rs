@@ -26,23 +26,37 @@ fn main() -> ExitCode {
             }
             "-s" | "--serial" => serial = true,
             s if s.starts_with("--delimiters=") => delim = s[13..].to_string(),
-            s if s.starts_with("-d") && s.len() > 2 => delim = s[2..].to_string(),
             s if s.starts_with('-') && s.len() > 1 => {
-                let mut ok = true;
-                for c in s[1..].chars() {
-                    match c {
+                // GNU getopt cluster: 'd' consumes the rest of the cluster
+                // or the next argument.
+                let chars: Vec<char> = s[1..].chars().collect();
+                let mut j = 0;
+                while j < chars.len() {
+                    match chars[j] {
                         's' => serial = true,
                         'd' => {
-                            eprintln!("paste: option requires an argument -- 'd'");
+                            let rest: String = chars[j + 1..].iter().collect();
+                            if !rest.is_empty() {
+                                delim = rest;
+                            } else {
+                                i += 1;
+                                if i < args.len() {
+                                    delim = args[i].clone();
+                                } else {
+                                    eprintln!("paste: option requires an argument -- 'd'");
+                                    eprintln!("Try 'paste --help' for more information.");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                            j = chars.len();
+                        }
+                        _ => {
+                            eprintln!("paste: invalid option -- '{}'", chars[j]);
+                            eprintln!("Try 'paste --help' for more information.");
                             return ExitCode::from(1);
                         }
-                        _ => ok = false,
                     }
-                }
-                if !ok {
-                    eprintln!("paste: invalid option -- '{}'", &s[1..2]);
-                    eprintln!("Try 'paste --help' for more information.");
-                    return ExitCode::from(1);
+                    j += 1;
                 }
             }
             _ => files.push(a.clone()),
