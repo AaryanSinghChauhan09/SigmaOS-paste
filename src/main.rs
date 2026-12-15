@@ -1,111 +1,417 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
-use sigmaos_paste::{paste_serial, read_lines};
+//! CLI for the SigmaOS `paste` port — faithful to GNU coreutils paste:
+//! getopt_long emulation, collapse_escapes delimiter decoding, parallel
+//! and serial merge engines, `-` shared standard input.
+
+use sigmaos_paste::{collapse_escapes, paste_parallel, paste_serial, Getc, ReaderCur, SharedStdin};
+
+type OpenedFiles = (Vec<Option<ReaderCur<File>>>, SharedStdin<io::Stdin>, bool);
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "--version") {
-        println!("Usage: paste [OPTION]... [FILE]...\n\nWrite lines consisting of sequentially corresponding lines\nfrom each FILE, separated by TABs.\n\n  -d, --delimiters=LIST  reuse characters from LIST instead of TABs\n  -s, --serial          paste one file at a time instead of in parallel\n      --help        display this help and exit\n      --version     output version information and exit");
-        return ExitCode::SUCCESS;
+const VERSION: &str = "paste (GNU coreutils) 9.4\n\
+Copyright (C) 2023 Free Software Foundation, Inc.\n\
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n\
+This is free software: you are free to change and redistribute it.\n\
+There is NO WARRANTY, to the extent permitted by law.\n\
+\n\
+Written by David M. Ihnat and David MacKenzie.\n";
+
+const HELP_TEMPLATE: &str = r#"Usage: {prog} [OPTION]... [FILE]...
+Write lines consisting of the sequentially corresponding lines from
+each FILE, separated by TABs, to standard output.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -d, --delimiters=LIST   reuse characters from LIST instead of TABs
+  -s, --serial            paste one file at a time instead of in parallel
+  -z, --zero-terminated    line delimiter is NUL, not newline
+      --help        display this help and exit
+      --version     output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Full documentation <https://www.gnu.org/software/coreutils/paste>
+or available locally via: info '(coreutils) paste invocation'
+"#;
+
+fn help_text() -> String {
+    HELP_TEMPLATE.replace("{prog}", &prog())
+}
+
+fn prog() -> String {
+    env::args_os()
+        .next()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "paste".into())
+}
+
+fn try_help() -> ! {
+    eprintln!("Try '{} --help' for more information.", prog());
+    std::process::exit(1);
+}
+
+fn fatal(msg: &str) -> ! {
+    eprintln!("{}: {}", prog(), msg);
+    std::process::exit(1);
+}
+
+/// os error text without Rust's " (os error N)" suffix.
+fn os_msg(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" (os error ") {
+        Some(p) if s.ends_with(')') => s[..p].to_string(),
+        _ => s,
     }
-    let mut delim = "\t".to_string();
-    let mut serial = false;
-    let mut files: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "-d" | "--delimiters" => {
-                i += 1;
-                if i < args.len() {
-                    delim = args[i].clone();
+}
+
+/// quotef(): shell-escape style — raw when simple, '…' otherwise.
+fn quotef(name: &[u8]) -> String {
+    let simple = name
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+'));
+    if simple && !name.is_empty() {
+        String::from_utf8_lossy(name).into_owned()
+    } else {
+        let inner: String = name
+            .iter()
+            .flat_map(|&b| {
+                if b == b'\'' {
+                    "'\\''".chars().collect::<Vec<_>>()
+                } else {
+                    vec![b as char]
                 }
+            })
+            .collect();
+        format!("'{}'", inner)
+    }
+}
+
+// ---- getopt_long emulation ("d:sz", permuting) ----
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LongKind {
+    Serial,
+    Delimiters,
+    ZeroTerminated,
+    Help,
+    Version,
+}
+
+const LONGOPTS: &[(&str, LongKind, bool)] = &[
+    ("serial", LongKind::Serial, false),
+    ("delimiters", LongKind::Delimiters, true),
+    ("zero-terminated", LongKind::ZeroTerminated, false),
+    ("help", LongKind::Help, false),
+    ("version", LongKind::Version, false),
+];
+
+fn resolve_long(name: &[u8]) -> Result<(LongKind, bool), String> {
+    let n = String::from_utf8_lossy(name);
+    let matches: Vec<(LongKind, bool)> = LONGOPTS
+        .iter()
+        .filter(|(lname, _, _)| lname.starts_with(n.as_ref()))
+        .map(|(_, k, a)| (*k, *a))
+        .collect();
+    let names: Vec<&str> = LONGOPTS
+        .iter()
+        .filter(|(lname, _, _)| lname.starts_with(n.as_ref()))
+        .map(|(lname, _, _)| *lname)
+        .collect();
+    match names.len() {
+        0 => Err(format!("unrecognized option '--{}'", n)),
+        1 => Ok(matches[0]),
+        _ => {
+            let poss: Vec<String> = names.iter().map(|s| format!("'--{}'", s)).collect();
+            Err(format!(
+                "option '--{}' is ambiguous; possibilities: {}",
+                n,
+                poss.join(" ")
+            ))
+        }
+    }
+}
+
+struct Opts {
+    delim_arg: Vec<u8>,
+    serial: bool,
+    zero: bool,
+    files: Vec<Vec<u8>>,
+    help: bool,
+    version: bool,
+}
+
+fn getopt_error(msg: String) -> ! {
+    eprintln!("{}: {}", prog(), msg);
+    try_help();
+}
+
+fn parse_args(args: &[OsString]) -> Opts {
+    let mut o = Opts {
+        delim_arg: b"\t".to_vec(),
+        serial: false,
+        zero: false,
+        files: Vec::new(),
+        help: false,
+        version: false,
+    };
+    let raw: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+
+    // GNU getopt permutes: options may follow operands.
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < raw.len() {
+        let a = raw[i];
+        if !end_opts && a.len() > 1 && a[0] == b'-' {
+            if a == b"--" {
+                end_opts = true;
+                i += 1;
+                continue;
             }
-            "-s" | "--serial" => serial = true,
-            s if s.starts_with("--delimiters=") => delim = s[13..].to_string(),
-            s if s.starts_with('-') && s.len() > 1 => {
-                // GNU getopt cluster: 'd' consumes the rest of the cluster
-                // or the next argument.
-                let chars: Vec<char> = s[1..].chars().collect();
-                let mut j = 0;
-                while j < chars.len() {
-                    match chars[j] {
-                        's' => serial = true,
-                        'd' => {
-                            let rest: String = chars[j + 1..].iter().collect();
-                            if !rest.is_empty() {
-                                delim = rest;
-                            } else {
+            if a.starts_with(b"--") {
+                let body = &a[2..];
+                let eq = body.iter().position(|&b| b == b'=');
+                let (name, inline) = match eq {
+                    Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+                    None => (body, None),
+                };
+                let (kind, has_arg) = match resolve_long(name) {
+                    Ok(k) => k,
+                    Err(mut e) => {
+                        if e.starts_with("unrecognized option") {
+                            e = format!(
+                                "unrecognized option '--{}'",
+                                String::from_utf8_lossy(body)
+                            );
+                        }
+                        getopt_error(e);
+                    }
+                };
+                let val: Option<Vec<u8>> = if has_arg {
+                    match inline {
+                        Some(v) => Some(v.to_vec()),
+                        None => {
+                            if i + 1 < raw.len() {
                                 i += 1;
-                                if i < args.len() {
-                                    delim = args[i].clone();
-                                } else {
-                                    eprintln!("paste: option requires an argument -- 'd'");
-                                    eprintln!("Try 'paste --help' for more information.");
-                                    return ExitCode::from(1);
-                                }
+                                Some(raw[i].to_vec())
+                            } else {
+                                getopt_error(format!(
+                                    "option '--{}' requires an argument",
+                                    String::from_utf8_lossy(name)
+                                ));
                             }
-                            j = chars.len();
                         }
-                        _ => {
-                            eprintln!("paste: invalid option -- '{}'", chars[j]);
-                            eprintln!("Try 'paste --help' for more information.");
-                            return ExitCode::from(1);
+                    }
+                } else {
+                    if inline.is_some() {
+                        getopt_error(format!(
+                            "option '--{}' doesn't allow an argument",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                    None
+                };
+                apply(&mut o, kind, val.as_deref());
+            } else {
+                // short cluster
+                let mut j = 1usize;
+                while j < a.len() {
+                    let c = a[j];
+                    match c {
+                        b'd' => {
+                            let v = if j + 1 < a.len() {
+                                a[j + 1..].to_vec()
+                            } else if i + 1 < raw.len() {
+                                i += 1;
+                                raw[i].to_vec()
+                            } else {
+                                getopt_error("option requires an argument -- 'd'".to_string());
+                            };
+                            apply(&mut o, LongKind::Delimiters, Some(&v));
+                            break;
                         }
+                        b's' => apply(&mut o, LongKind::Serial, None),
+                        b'z' => apply(&mut o, LongKind::ZeroTerminated, None),
+                        _ => getopt_error(format!("invalid option -- '{}'", c as char)),
                     }
                     j += 1;
                 }
             }
-            _ => files.push(a.clone()),
+            i += 1;
+            continue;
         }
+        o.files.push(a.to_vec());
         i += 1;
     }
-    if files.is_empty() {
-        files.push("-".to_string());
-    }
-    // GNU -d cycles through delimiter chars
-    let delim_chars: Vec<String> = delim.chars().map(|c| c.to_string()).collect();
-    let mut loaded: Vec<Vec<String>> = Vec::new();
-    for f in &files {
-        let res = if f == "-" {
-            read_lines(BufReader::new(io::stdin().lock()))
-        } else {
-            File::open(f).and_then(|file| read_lines(BufReader::new(file)))
-        };
-        match res {
-            Ok(lines) => loaded.push(lines),
-            Err(e) => {
-                eprintln!("paste: {f}: {e}");
-                return ExitCode::from(1);
-            }
+    o
+}
+
+fn apply(o: &mut Opts, kind: LongKind, arg: Option<&[u8]>) {
+    match kind {
+        LongKind::Serial => o.serial = true,
+        LongKind::ZeroTerminated => o.zero = true,
+        LongKind::Help => o.help = true,
+        LongKind::Version => o.version = true,
+        LongKind::Delimiters => {
+            let a = arg.unwrap_or(b"");
+            // optarg[0]=='\0' → "\\0" so collapse yields a single NUL.
+            o.delim_arg = if a.is_empty() {
+                b"\\0".to_vec()
+            } else {
+                a.to_vec()
+            };
         }
     }
-    if serial {
-        for row in paste_serial(&loaded, &delim) {
-            println!("{row}");
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().collect();
+    let o = parse_args(&args);
+
+    if o.help {
+        print!("{}", help_text());
+        return ExitCode::SUCCESS;
+    }
+    if o.version {
+        print!("{}", VERSION);
+        return ExitCode::SUCCESS;
+    }
+
+    let delims = match collapse_escapes(&o.delim_arg) {
+        Ok(d) => d,
+        Err(_) => {
+            // c_maybe quoting: raw unless the arg needs quotes.
+            let needs_quote = o
+                .delim_arg
+                .iter()
+                .any(|&b| !(0x20..0x7f).contains(&b) || matches!(b, b'\'' | b'"' | b' ' | b'`'));
+            let shown = if needs_quote {
+                format!("'{}'", String::from_utf8_lossy(&o.delim_arg))
+            } else {
+                String::from_utf8_lossy(&o.delim_arg).into_owned()
+            };
+            fatal(&format!(
+                "delimiter list ends with an unescaped backslash: {}",
+                shown
+            ));
         }
+    };
+    let line_delim = if o.zero { 0 } else { b'\n' };
+
+    let names: Vec<Vec<u8>> = if o.files.is_empty() {
+        vec![b"-".to_vec()]
     } else {
-        // per-column delimiter cycling: delimiter i between col i and i+1
-        let max = loaded.iter().map(|f| f.len()).max().unwrap_or(0);
-        for i in 0..max {
-            let mut parts: Vec<String> = Vec::new();
-            for (fi, f) in loaded.iter().enumerate() {
-                let cell = f.get(i).cloned().unwrap_or_default();
-                if fi > 0 {
-                    let d = if delim_chars.is_empty() {
-                        "\t".to_string()
-                    } else {
-                        delim_chars[(fi - 1) % delim_chars.len()].clone()
-                    };
-                    parts.push(d);
+        o.files.clone()
+    };
+
+    if o.serial {
+        run_serial(&names, &delims, line_delim)
+    } else {
+        run_parallel(&names, &delims, line_delim)
+    }
+}
+
+/// Build the shared stdin handle once; every `-` operand shares it.
+fn stdin_shared() -> SharedStdin<io::Stdin> {
+    SharedStdin::new(io::stdin())
+}
+
+fn open_files(names: &[Vec<u8>]) -> Result<OpenedFiles, (usize, String)> {
+    let shared = stdin_shared();
+    let mut files = Vec::with_capacity(names.len());
+    let mut opened_stdin_fd = false;
+    let mut have_dash = false;
+    for (i, n) in names.iter().enumerate() {
+        if n == b"-" {
+            have_dash = true;
+            files.push(None);
+        } else {
+            match File::open(std::ffi::OsStr::from_bytes(n)) {
+                Ok(f) => {
+                    use std::os::unix::io::AsRawFd;
+                    if f.as_raw_fd() == 0 {
+                        opened_stdin_fd = true;
+                    }
+                    files.push(Some(ReaderCur::new(f)));
                 }
-                parts.push(cell);
+                Err(e) => return Err((i, os_msg(&e))),
             }
-            println!("{}", parts.concat());
         }
     }
-    ExitCode::SUCCESS
+    Ok((files, shared, opened_stdin_fd && have_dash))
+}
+
+fn run_parallel(names: &[Vec<u8>], delims: &[u8], line_delim: u8) -> ExitCode {
+    let (files, shared, stdin_closed_conflict) = match open_files(names) {
+        Ok(v) => v,
+        Err((i, e)) => fatal(&format!("{}: {}", quotef(&names[i]), e)),
+    };
+    if stdin_closed_conflict {
+        fatal("standard input is closed");
+    }
+
+    let mut getcs: Vec<Box<dyn Getc + '_>> = Vec::with_capacity(names.len());
+    for f in files {
+        match f {
+            Some(r) => getcs.push(Box::new(r)),
+            None => getcs.push(Box::new(shared.handle())),
+        }
+    }
+
+    let mut out = Vec::new();
+    let errors = paste_parallel(&mut getcs, delims, line_delim, &mut out);
+    let mut so = io::stdout().lock();
+    let _ = so.write_all(&out);
+    let _ = so.flush();
+
+    let mut code = 0u8;
+    let mut se = io::stderr().lock();
+    for (i, e) in errors {
+        let _ = writeln!(se, "{}: {}: {}", prog(), quotef(&names[i]), e);
+        code = 1;
+    }
+    ExitCode::from(code)
+}
+
+fn run_serial(names: &[Vec<u8>], delims: &[u8], line_delim: u8) -> ExitCode {
+    // Serial mode opens each file in turn; fopen failures are reported
+    // and the file is skipped entirely (no output line for it).
+    let shared = stdin_shared();
+    let mut out = Vec::new();
+    let mut code = 0u8;
+    let mut se = io::stderr().lock();
+
+    let mut getcs: Vec<Box<dyn Getc + '_>> = Vec::new();
+    let mut engine_names: Vec<&[u8]> = Vec::new();
+    for n in names {
+        if n == b"-" {
+            getcs.push(Box::new(shared.handle()));
+            engine_names.push(n);
+        } else {
+            match File::open(std::ffi::OsStr::from_bytes(n)) {
+                Ok(f) => {
+                    getcs.push(Box::new(ReaderCur::new(f)));
+                    engine_names.push(n);
+                }
+                Err(e) => {
+                    let _ = writeln!(se, "{}: {}: {}", prog(), quotef(n), os_msg(&e));
+                    code = 1;
+                }
+            }
+        }
+    }
+    let errors = paste_serial(&mut getcs, delims, line_delim, &mut out);
+    let mut so = io::stdout().lock();
+    let _ = so.write_all(&out);
+    let _ = so.flush();
+    for (i, e) in errors {
+        let _ = writeln!(se, "{}: {}: {}", prog(), quotef(engine_names[i]), e);
+        code = 1;
+    }
+    ExitCode::from(code)
 }
