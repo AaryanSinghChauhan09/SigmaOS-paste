@@ -4,7 +4,10 @@
 //! getopt_long emulation, collapse_escapes delimiter decoding, parallel
 //! and serial merge engines, `-` shared standard input.
 
-use sigmaos_paste::{collapse_escapes, paste_parallel, paste_serial, Getc, ReaderCur, SharedStdin};
+use sigmaos_paste::{
+    collapse_escapes, paste_parallel, paste_serial, quotef as quotef_bytes, Getc, ReaderCur,
+    SharedStdin,
+};
 
 type OpenedFiles = (Vec<Option<ReaderCur<File>>>, SharedStdin<io::Stdin>, bool);
 use std::env;
@@ -67,28 +70,6 @@ fn os_msg(e: &io::Error) -> String {
     match s.rfind(" (os error ") {
         Some(p) if s.ends_with(')') => s[..p].to_string(),
         _ => s,
-    }
-}
-
-/// quotef(): shell-escape style — raw when simple, '…' otherwise.
-fn quotef(name: &[u8]) -> String {
-    let simple = name
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+'));
-    if simple && !name.is_empty() {
-        String::from_utf8_lossy(name).into_owned()
-    } else {
-        let inner: String = name
-            .iter()
-            .flat_map(|&b| {
-                if b == b'\'' {
-                    "'\\''".chars().collect::<Vec<_>>()
-                } else {
-                    vec![b as char]
-                }
-            })
-            .collect();
-        format!("'{}'", inner)
     }
 }
 
@@ -344,6 +325,12 @@ fn open_files(names: &[Vec<u8>]) -> Result<OpenedFiles, (usize, String)> {
         }
     }
     Ok((files, shared, opened_stdin_fd && have_dash))
+}
+
+/// quotef() rendered as UTF-8 (output is always valid UTF-8:
+/// unsafe bytes are emitted as $'\ooo' escapes).
+fn quotef(name: &[u8]) -> String {
+    String::from_utf8_lossy(&quotef_bytes(name)).into_owned()
 }
 
 fn run_parallel(names: &[Vec<u8>], delims: &[u8], line_delim: u8) -> ExitCode {
