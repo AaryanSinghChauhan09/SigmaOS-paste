@@ -1,6 +1,6 @@
 ---
 name: sigmaos-paste-maintenance
-description: Maintain SigmaOS-paste (system): paste(1)-compatible line comparison tool
+description: "Maintain SigmaOS-paste (system): paste(1)-compatible line comparison tool"
 ---
 
 # SigmaOS-paste Maintenance & Parity Skill
