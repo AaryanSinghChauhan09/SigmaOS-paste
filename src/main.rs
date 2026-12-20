@@ -115,7 +115,10 @@ fn resolve_long(name: &[u8], disp: &[u8]) -> Result<(LongKind, bool), String> {
         .map(|(lname, _, _)| *lname)
         .collect();
     match names.len() {
-        0 => Err(format!("unrecognized option '--{}'", String::from_utf8_lossy(disp))),
+        0 => Err(format!(
+            "unrecognized option '--{}'",
+            String::from_utf8_lossy(disp)
+        )),
         1 => Ok(matches[0]),
         _ => {
             let poss: Vec<String> = names.iter().map(|s| format!("'--{}'", s)).collect();
@@ -202,7 +205,7 @@ fn parse_args(args: &[OsString]) -> Opts {
                     if inline.is_some() {
                         getopt_error(format!(
                             "option '--{}' doesn't allow an argument",
-                            String::from_utf8_lossy(name)
+                            canonical_name(kind)
                         ));
                     }
                     None
