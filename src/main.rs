@@ -92,7 +92,17 @@ const LONGOPTS: &[(&str, LongKind, bool)] = &[
     ("version", LongKind::Version, false),
 ];
 
-fn resolve_long(name: &[u8]) -> Result<(LongKind, bool), String> {
+fn canonical_name(k: LongKind) -> &'static str {
+    match k {
+        LongKind::Serial => "serial",
+        LongKind::Delimiters => "delimiters",
+        LongKind::ZeroTerminated => "zero-terminated",
+        LongKind::Help => "help",
+        LongKind::Version => "version",
+    }
+}
+
+fn resolve_long(name: &[u8], disp: &[u8]) -> Result<(LongKind, bool), String> {
     let n = String::from_utf8_lossy(name);
     let matches: Vec<(LongKind, bool)> = LONGOPTS
         .iter()
@@ -105,13 +115,13 @@ fn resolve_long(name: &[u8]) -> Result<(LongKind, bool), String> {
         .map(|(lname, _, _)| *lname)
         .collect();
     match names.len() {
-        0 => Err(format!("unrecognized option '--{}'", n)),
+        0 => Err(format!("unrecognized option '--{}'", String::from_utf8_lossy(disp))),
         1 => Ok(matches[0]),
         _ => {
             let poss: Vec<String> = names.iter().map(|s| format!("'--{}'", s)).collect();
             Err(format!(
                 "option '--{}' is ambiguous; possibilities: {}",
-                n,
+                String::from_utf8_lossy(disp),
                 poss.join(" ")
             ))
         }
@@ -161,7 +171,7 @@ fn parse_args(args: &[OsString]) -> Opts {
                     Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
                     None => (body, None),
                 };
-                let (kind, has_arg) = match resolve_long(name) {
+                let (kind, has_arg) = match resolve_long(name, body) {
                     Ok(k) => k,
                     Err(mut e) => {
                         if e.starts_with("unrecognized option") {
@@ -183,7 +193,7 @@ fn parse_args(args: &[OsString]) -> Opts {
                             } else {
                                 getopt_error(format!(
                                     "option '--{}' requires an argument",
-                                    String::from_utf8_lossy(name)
+                                    canonical_name(kind)
                                 ));
                             }
                         }
